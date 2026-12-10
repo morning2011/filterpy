@@ -24,4 +24,8 @@ actual resample.
 
 -----
 
+.. autofunction:: conditional_systematic_resample
+
+-----
+
 .. autofunction:: multinomial_resample

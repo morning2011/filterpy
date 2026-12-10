@@ -1,3 +1,16 @@
+Version 2.0.0
+=============
+
+* Added conditional systematic resampling
+(``filterpy.monte_carlo.conditional_systematic_resample``, also reachable
+by passing a condition to ``systematic_resample``). It draws the exact
+joint law of systematic resampling conditioned on one or more
+descendant/ancestor relations, so a conditional particle filter can keep a
+given reference trajectory alive. Conditions with zero probability raise
+``ConditionalResamplingError``; the unconditional entry points are
+unchanged.
+
+
 Version 1.4.5
 =============
 
