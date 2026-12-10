@@ -8,7 +8,7 @@ Created on Mon Aug  6 07:53:34 2018
 from __future__ import (absolute_import, division)
 import numpy as np
 from numpy import dot, asarray, zeros, outer
-from filterpy.common import pretty_str
+from filterpy.common import pretty_str, update_mode_probabilities
 
 
 class IMMEstimator(object):
@@ -169,14 +169,25 @@ class IMMEstimator(object):
             measurement for this update.
         """
 
-        # run update on each filter, and save the likelihood
+        # run update on each filter, and save the likelihood. The clamped
+        # ``f.likelihood`` values are kept for backwards compatibility /
+        # inspection; the probability update below uses the full-range
+        # log-likelihoods so that observations far from every mode do not
+        # make all modes collapse to the same underflowed likelihood.
+        log_likelihoods = zeros(self.N)
         for i, f in enumerate(self.filters):
             f.update(z)
             self.likelihood[i] = f.likelihood
+            log_likelihoods[i] = f.log_likelihood
 
-        # update mode probabilities from total probability * likelihood
-        self.mu = self.cbar * self.likelihood
-        self.mu /= np.sum(self.mu)  # normalize
+        # Update mode probabilities from the Markov transition prior
+        # (cbar = mu @ M, with M[i, j] the probability of switching from
+        # mode i to mode j) times each mode's measurement likelihood. The
+        # Bayes rule is evaluated and normalized in log space:
+        #   mu_j^+ = cbar_j * L_j / sum_k(cbar_k * L_k)
+        # which stays accurate and validly normalized for extremely small
+        # likelihoods and across consecutive observations.
+        self.mu = update_mode_probabilities(self.cbar, log_likelihoods)
 
         self._compute_mixing_probabilities()
 
@@ -245,12 +256,31 @@ class IMMEstimator(object):
     def _compute_mixing_probabilities(self):
         """
         Compute the mixing probability for each filter.
+
+        ``cbar[j]`` is the predicted probability of mode j after the
+        Markov transition and ``omega[i, j]`` is the probability that the
+        previous mode was i conditional on the current mode being j:
+
+            omega[i, j] = M[i, j] * mu[i] / cbar[j]
+
+        with the code's convention that ``M[i, j]`` is the probability of
+        switching *from* mode i *to* mode j.
+
+        If ``cbar[j] == 0`` the destination mode has zero transition prior
+        (e.g. an identity transition after a mode's posterior collapsed to
+        exactly zero); the conditional mixing column is undefined. A
+        uniform column is used instead so every filter keeps a finite mixed
+        initial state and no NaN propagates into later predictions; the
+        zero-prior mode still receives zero posterior weight in the update.
         """
 
         self.cbar = dot(self.mu, self.M)
         for i in range(self.N):
             for j in range(self.N):
-                self.omega[i, j] = (self.M[i, j]*self.mu[i]) / self.cbar[j]
+                if self.cbar[j] > 0.0:
+                    self.omega[i, j] = (self.M[i, j]*self.mu[i]) / self.cbar[j]
+                else:
+                    self.omega[i, j] = 1.0 / self.N
 
     def __repr__(self):
         return '\n'.join([

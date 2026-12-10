@@ -19,7 +19,7 @@ from __future__ import absolute_import, division
 
 from copy import deepcopy
 import numpy as np
-from filterpy.common import pretty_str
+from filterpy.common import pretty_str, update_mode_probabilities
 
 
 class MMAEFilterBank(object):
@@ -198,12 +198,23 @@ class MMAEFilterBank(object):
         if H is None:
             H = self.H
 
-        # new probability is recursively defined as prior * likelihood
+        # Run each bank filter's measurement update and collect the exact
+        # log-likelihood of the measurement under each mode. Using the log
+        # density (rather than the exp()ed ``f.likelihood``, which is clamped
+        # at sys.float_info.min once it underflows) preserves the relative
+        # evidence between modes even when the observation is extremely far
+        # from every motion model.
+        log_likelihoods = np.empty(len(self.filters), dtype=float)
         for i, f in enumerate(self.filters):
             f.update(z, R, H)
-            self.p[i] *= f.likelihood
+            log_likelihoods[i] = f.log_likelihood
 
-        self.p /= sum(self.p) # normalize
+        # New probability is recursively defined as prior * likelihood.
+        # Perform the Bayes update and normalization in log space so the
+        # posterior stays accurate and validly normalized for arbitrarily
+        # small (yet relatively different) likelihoods and across consecutive
+        # observations.
+        self.p = update_mode_probabilities(self.p, log_likelihoods)
 
         # compute estimated state and covariance of the bank of filters.
         self.P = np.zeros(self.filters[0].P.shape)
@@ -235,5 +246,5 @@ class MMAEFilterBank(object):
             pretty_str('dim_x', self.dim_x),
             pretty_str('x', self.x),
             pretty_str('P', self.P),
-            pretty_str('log-p', self.p),
+            pretty_str('p', self.p),
             ])

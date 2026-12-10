@@ -321,6 +321,116 @@ def pprint(label, arr, **kwargs):
     print(pretty_str(label, arr), **kwargs)
 
 
+def log_probabilities(probabilities):
+    """Logarithm of probabilities, mapping exact zeros to ``-inf``.
+
+    Unlike ``np.log`` this does not emit a divide-by-zero warning for
+    entries that are exactly zero (modes the prior assigns no mass to, or
+    transition-prior columns with zero probability).
+
+    Parameters
+    ----------
+    probabilities : array_like of float
+        Nonnegative probabilities.
+
+    Returns
+    -------
+    log_p : ndarray of float
+        ``log(probabilities)`` with ``log(0) = -inf``.
+    """
+
+    probabilities = np.asarray(probabilities, dtype=float)
+    log_p = np.full(probabilities.shape, -np.inf, dtype=float)
+    np.log(probabilities, out=log_p, where=probabilities > 0.0)
+    return log_p
+
+
+def normalize_log_weights(log_weights):
+    """Normalize unnormalized log-weights with a stable softmax.
+
+    For unnormalized masses ``w_i = exp(log_weights_i)`` this returns
+    ``w_i / sum_j w_j``. Subtracting the maximum log-weight before
+    exponentiating (the log-sum-exp trick) keeps the *relative* evidence
+    between models intact even when every individual mass is far below the
+    floating-point underflow threshold -- the situation that makes raw
+    likelihood products collapse to identical floor values and report
+    uniform mode probabilities.
+
+    Parameters
+    ----------
+    log_weights : array_like of float
+        Logarithms of the unnormalized weights. ``-inf`` entries denote
+        zero mass.
+
+    Returns
+    -------
+    weights : ndarray of float
+        Normalized probabilities in ``[0, 1]`` whose sum is 1 up to
+        floating-point roundoff.
+
+    Notes
+    -----
+    If every weight has zero mass (every log-weight is ``-inf``), a
+    uniform distribution is returned so callers always obtain a valid,
+    normalized probability vector instead of NaNs. Inputs containing NaN
+    are propagated so degenerate computations remain visible.
+    """
+
+    log_weights = np.asarray(log_weights, dtype=float)
+
+    if log_weights.size == 0:
+        return log_weights
+
+    max_log = np.max(log_weights)
+
+    if np.isneginf(max_log):
+        return np.full(log_weights.shape, 1.0 / log_weights.size, dtype=float)
+
+    # Shift by the maximum so the largest shifted weight is exactly 1;
+    # this prevents overflow and preserves ratios across the full dynamic
+    # range of the log-weights.
+    shifted = np.exp(log_weights - max_log)
+    return shifted / np.sum(shifted)
+
+
+def update_mode_probabilities(prior, log_likelihoods):
+    """Bayesian update of model/mode probabilities in log space.
+
+    Implements
+
+    .. math::
+        p_i^+ = \\frac{p_i\\,L_i}{\\sum_j p_j\\,L_j}
+
+    where ``prior`` are the predicted mode probabilities (for MMAE the
+    previous posterior ``bank.p``; for IMM the Markov transition prior
+    ``cbar = mu @ M``) and ``log_likelihoods`` are the per-model
+    log-likelihoods of the new measurement.
+
+    The multiplication and normalization are performed entirely in the log
+    domain via :func:`normalize_log_weights`, so extremely small likelihoods
+    (measurements far from every motion mode) never underflow into
+    indistinguishable zero/floor values.
+
+    Parameters
+    ----------
+    prior : array_like of float
+        Predicted probability of each mode, must be nonnegative and sum to
+        one (exact zeros are allowed).
+
+    log_likelihoods : array_like of float
+        Log-likelihood of the measurement under each mode's filter.
+
+    Returns
+    -------
+    posterior : ndarray of float
+        Normalized posterior mode probabilities.
+    """
+
+    return normalize_log_weights(
+        log_probabilities(prior) + np.asarray(log_likelihoods, dtype=float)
+    )
+
+
 def reshape_z(z, dim_z, ndim):
     """ensure z is a (dim_z, 1) shaped vector"""
 
