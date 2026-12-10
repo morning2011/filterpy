@@ -1139,6 +1139,124 @@ def rand_student_t(df, mu=0, std=1):
     return x / (math.sqrt(y / df)) + mu
 
 
+def _nees_single(err, cov):
+    """Normalized estimation error squared for one error/covariance pair.
+
+    This is the per-sample workhorse of :func:`NEES`.  It behaves exactly
+    like ``err.T @ inv(cov) @ err`` whenever ``cov`` is positive definite.
+
+    A covariance produced by a state estimator with exact deterministic
+    constraints (for example a state coordinate fixed by a constraint) is
+    legitimately singular: its range is the subspace the estimate is
+    allowed to live in and its null space is the constrained-away
+    directions.  For such a covariance the quadratic form is evaluated with
+    a symmetric eigendecomposition restricted to the active (non-zero
+    eigenvalue) subspace.  This is mathematically identical to first
+    reducing the state to the unconstrained coordinates and computing the
+    ordinary NEES there, so the result agrees with the reduced-dimension
+    statistic to machine precision.  Because the computation is an
+    orthogonal-basis quadratic form it is invariant to rotations of the
+    state coordinates.
+
+    If ``err`` has a non-negligible component in the null space of ``cov``
+    the estimate error violates a hard constraint.  No finite normalized
+    error exists for that direction (the corresponding variance is zero),
+    so ``inf`` is returned as the explicit incompatible result.
+
+    Parameters
+    ----------
+    err : array_like
+        Estimation error ``x_true - x_est`` for one time step, shape
+        ``(n,)`` or ``(n, 1)``.
+
+    cov : array_like
+        Covariance matrix, shape ``(n, n)``.  May be singular.
+
+    Returns
+    -------
+    nees : float
+        The normalized estimation error squared, or ``inf`` when the error
+        is incompatible with the constraints encoded by ``cov``.
+
+    Raises
+    ------
+    ValueError
+        If ``cov`` is not square or ``err`` and ``cov`` dimensions disagree.
+    """
+
+    e = np.asarray(err, dtype=float)
+    p = np.asarray(cov, dtype=float)
+
+    if p.ndim == 0:
+        p = p.reshape(1, 1)
+    p = np.atleast_2d(p)
+
+    # Accept row/column vectors as well as plain 1-D vectors.
+    e = np.asarray(e, dtype=float).reshape(-1)
+
+    n = p.shape[0]
+    if p.shape[1] != n:
+        raise ValueError('covariance must be a square matrix')
+    if e.size != n:
+        raise ValueError(
+            'error vector and covariance have incompatible dimensions: '
+            'error has %d elements but covariance is %dx%d'
+            % (e.size, n, p.shape[1]))
+
+    # Symmetric eigendecomposition of the symmetric part.  Covariances are
+    # symmetric by construction; the averaging only removes tiny asymmetry
+    # introduced by roundoff so the symmetric eigensolver can be used.  This
+    # also reveals the rank: a constraint direction is an exact zero
+    # eigenvalue that can reappear as a ~machine-epsilon positive value
+    # after rotating the coordinates, so a Cholesky test alone is not a
+    # reliable singularity check here.
+    eigenvalues, eigenvectors = np.linalg.eigh(0.5 * (p + p.T))
+
+    # Rank cutoff relative to the largest eigenvalue.  Directions fixed by
+    # an exact constraint have eigenvalues of exactly zero (or only
+    # ~machine-epsilon times the largest eigenvalue after a rotation),
+    # while genuine active directions are separated by orders of magnitude
+    # in any well-posed constrained estimation problem.
+    largest = abs(float(eigenvalues[-1])) if eigenvalues.size else 0.0
+    rank_tol = 1e-12 * largest
+    active = eigenvalues > rank_tol
+
+    if np.all(active):
+        # Full-rank positive-definite covariance: keep the original
+        # inv-based computation verbatim so the numerical meaning is
+        # unchanged.
+        return float(np.dot(e.T, linalg.inv(p)).dot(e))
+
+    # Rank-deficient (constrained) covariance: evaluate the quadratic form
+    # in the active eigenbasis -- the reduced-dimension NEES.
+    if np.any(active):
+        # Coordinates of the error in the active eigenbasis and the
+        # reduced quadratic form sum_k e_k^2 / lambda_k.
+        e_active = np.dot(eigenvectors[:, active].T, e)
+        nees = float(np.sum(e_active * e_active / eigenvalues[active]))
+    else:
+        # Every variance is zero: the covariance pins the whole state.
+        nees = 0.0
+
+    null_mask = ~active
+    if np.any(null_mask):
+        # Component of the error lying in the constrained (null) subspace.
+        e_null = np.dot(eigenvectors[:, null_mask].T, e)
+        null_norm = float(np.linalg.norm(e_null))
+
+        # Vectors exactly in range(p) leak into the null eigenvectors only
+        # at machine-roundoff level (~eps * ||e||).  Tolerate a band at the
+        # 1e-9 scale used by the consistency checks (with an absolute floor
+        # for very small errors); anything larger is a real constraint
+        # violation and must be reported as incompatible.
+        error_norm = float(np.linalg.norm(e))
+        compatibility_tol = 1e-9 * max(error_norm, 1.0)
+        if null_norm > compatibility_tol:
+            return float('inf')
+
+    return nees
+
+
 def NEES(xs, est_xs, ps):
     """
     Computes the normalized estimated error squared (NEES) test on a sequence
@@ -1146,6 +1264,20 @@ def NEES(xs, est_xs, ps):
     the covariance matches the Kalman filter's covariance. If this holds,
     then the mean of the NEES should be equal to or less than the dimension
     of x.
+
+    Covariances with exact zero eigenvalues are supported: such a singular
+    covariance encodes deterministic constraints on the state.  For an
+    error lying in the covariance's active subspace the returned value is
+    the NEES of the corresponding reduced (unconstrained) statistic.  An
+    error with a component outside that subspace violates the constraints
+    and the corresponding entry is ``inf``, so constrained and
+    constraint-violating errors are distinguished instead of raising.
+    Each time step is evaluated independently (error subtraction and the
+    normalized-error computation per entry), so a degenerate or
+    incompatible entry in the batch never prevents the other entries from
+    being computed.  Both stacked arrays (``xs``/``est_xs`` of shape
+    ``(n_steps, n_state)``) and sequences of per-step vectors are
+    accepted.
 
     Examples
     --------
@@ -1160,24 +1292,31 @@ def NEES(xs, est_xs, ps):
     ----------
 
     xs : list-like
-        sequence of true values for the state x
+        sequence of true values for the state x (stacked array or sequence
+        of per-step vectors)
 
     est_xs : list-like
-        sequence of estimates from an estimator (such as Kalman filter)
+        sequence of estimates from an estimator (such as Kalman filter),
+        matching ``xs``
 
     ps : list-like
-        sequence of covariance matrices from the estimator
+        sequence of covariance matrices from the estimator; entries may be
+        singular when the state is subject to deterministic constraints
 
     Returns
     -------
 
     errs : list of floats
-       list of NEES computed for each estimate
+       list of NEES computed for each estimate.  A finite value is the
+       normalized error within the covariance's active (constraint-free)
+       subspace; ``inf`` marks an error that violates a deterministic
+       constraint encoded by the covariance.
 
     """
 
-    est_err = xs - est_xs
     errs = []
-    for x, p in zip(est_err, ps):
-        errs.append(np.dot(x.T, linalg.inv(p)).dot(x))
+    for x_true, x_est, p in zip(xs, est_xs, ps):
+        err = np.asarray(x_true, dtype=float) - \
+            np.asarray(x_est, dtype=float)
+        errs.append(_nees_single(err, p))
     return errs
